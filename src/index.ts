@@ -1,282 +1,74 @@
 export interface Env {
   FIREBASE_DATABASE_URL: string;
   FIREBASE_API_KEY: string;
-  FIREBASE_SERVICE_ACCOUNT_JSON: string;
-  ADMIN_UIDS: string;
-  ALLOWED_ORIGIN: string;
-  APP_ID: string;
+  FIREBASE_PROJECT_ID: string;
+  CONNECT_SECRET: string;
+  ALLOWED_ORIGIN?: string;
 }
 
-type Json = Record<string, any>;
-type DbResult<T> = { value: T; etag: string | null };
-
+type Obj = Record<string, any>;
+const enc = new TextEncoder();
 const json = (data: unknown, status = 200, headers: HeadersInit = {}) =>
   new Response(JSON.stringify(data), { status, headers: { "content-type": "application/json; charset=utf-8", ...headers } });
 const fail = (message: string, status = 400) => json({ ok: false, error: message }, status);
-const enc = new TextEncoder();
-const b64url = (bytes: Uint8Array) => btoa(String.fromCharCode(...bytes)).replace(/=/g, "").replace(/\+/g, "-").replace(/\//g, "_");
-const strB64url = (s: string) => b64url(enc.encode(s));
-
-function cors(request: Request, env: Env): Headers {
-  const h = new Headers({ "Vary": "Origin", "Access-Control-Allow-Methods": "GET,POST,OPTIONS", "Access-Control-Allow-Headers": "Authorization,Content-Type" });
-  const origin = request.headers.get("Origin");
-  if (origin && origin === env.ALLOWED_ORIGIN) h.set("Access-Control-Allow-Origin", origin);
+const str = (v: unknown, max = 256): v is string => typeof v === "string" && v.trim().length > 0 && v.length <= max;
+const hex = (b: Uint8Array) => [...b].map(x => x.toString(16).padStart(2, "0")).join("");
+const randomHex = (n = 32) => hex(crypto.getRandomValues(new Uint8Array(n)));
+async function sha256(s: string) { return hex(new Uint8Array(await crypto.subtle.digest("SHA-256", enc.encode(s)))); }
+function cors(req: Request, env: Env) {
+  const h = new Headers({ Vary: "Origin", "Access-Control-Allow-Methods": "GET,POST,OPTIONS", "Access-Control-Allow-Headers": "Authorization,Content-Type" });
+  const origin = req.headers.get("Origin");
+  if (origin && env.ALLOWED_ORIGIN && (env.ALLOWED_ORIGIN === "*" || origin === env.ALLOWED_ORIGIN)) h.set("Access-Control-Allow-Origin", env.ALLOWED_ORIGIN === "*" ? "*" : origin);
   return h;
 }
-function withCors(response: Response, headers: Headers): Response {
-  const merged = new Headers(response.headers); headers.forEach((v, k) => merged.set(k, v));
-  return new Response(response.body, { status: response.status, statusText: response.statusText, headers: merged });
+function merge(res: Response, h: Headers) { const x = new Headers(res.headers); h.forEach((v,k)=>x.set(k,v)); return new Response(res.body,{status:res.status,statusText:res.statusText,headers:x}); }
+async function readBody(req: Request): Promise<Obj> { try { const x=await req.json(); return x && typeof x === "object" ? x as Obj : {}; } catch { return {}; } }
+
+function dbUrl(env:Env,path:string){return `${env.FIREBASE_DATABASE_URL.replace(/\/$/,"")}/${path.replace(/^\//,"")}.json`;}
+async function dbGet<T>(env:Env,path:string):Promise<T|null>{const r=await fetch(dbUrl(env,path));if(!r.ok)throw new Error(`Firebase okuma hatası: ${r.status}`);return await r.json() as T|null;}
+async function dbPut(env:Env,path:string,value:unknown){const r=await fetch(dbUrl(env,path),{method:"PUT",headers:{"content-type":"application/json"},body:JSON.stringify(value)});if(!r.ok)throw new Error(`Firebase yazma hatası: ${r.status}`);}
+async function dbPatch(env:Env,path:string,value:unknown){const r=await fetch(dbUrl(env,path),{method:"PATCH",headers:{"content-type":"application/json"},body:JSON.stringify(value)});if(!r.ok)throw new Error(`Firebase güncelleme hatası: ${r.status}`);}
+async function tx<T>(env:Env,path:string,mutate:(v:T|null)=>T|null):Promise<{value:T|null;committed:boolean}>{for(let i=0;i<8;i++){const g=await fetch(dbUrl(env,path),{headers:{"X-Firebase-ETag":"true"}});if(!g.ok)throw new Error(`Firebase transaction read ${g.status}`);const cur=await g.json() as T|null;const etag=g.headers.get("ETag");if(!etag)throw new Error("Firebase ETag alınamadı.");const next=mutate(cur);if(next===null)return{value:cur,committed:false};const p=await fetch(dbUrl(env,path),{method:"PUT",headers:{"content-type":"application/json","if-match":etag},body:JSON.stringify(next)});if(p.status===412)continue;if(!p.ok)throw new Error(`Firebase transaction write ${p.status}`);return{value:next,committed:true};}throw new Error("Veritabanı yoğun, tekrar dene.");}
+
+async function passwordHash(password:string,salt:string){const material=await crypto.subtle.importKey("raw",enc.encode(password),"PBKDF2",false,["deriveBits"]);const bits=await crypto.subtle.deriveBits({name:"PBKDF2",salt:enc.encode(salt),iterations:210000,hash:"SHA-256"},material,256);return hex(new Uint8Array(bits));}
+function usernameKey(name:string){return name.normalize("NFKC").trim().toLowerCase();}
+function keyString(v:unknown,max=160):v is string{return str(v,max);}
+function makeKey(){return `MENEX-${randomHex(24).toUpperCase().match(/.{1,8}/g)!.join("-")}`;}
+async function audit(env:Env,uid:string,action:string,detail:Obj={}){await dbPut(env,`audit/${crypto.randomUUID()}`,{uid,action,detail,createdAt:Date.now()});}
+
+async function sessionUser(req:Request,env:Env):Promise<{uid:string;user:Obj}>{const h=req.headers.get("Authorization")||"";if(!h.startsWith("Bearer "))throw new Error("Oturum anahtarı gerekli.");const token=h.slice(7);const sid=await sha256(token);const s=await dbGet<Obj>(env,`sessions/${sid}`);if(!s||s.expiresAt<=Date.now())throw new Error("Oturum geçersiz veya süresi dolmuş.");const u=await dbGet<Obj>(env,`users/${s.uid}`);if(!u||u.banned)throw new Error("Hesap bulunamadı veya engellenmiş.");return{uid:s.uid,user:u};}
+async function adminUser(req:Request,env:Env){const u=await sessionUser(req,env);if(u.user.role!=="admin")throw new Error("Yönetici yetkisi gerekli.");return u;}
+async function handle(req:Request,env:Env):Promise<Response>{
+ const url=new URL(req.url),path=url.pathname.replace(/\/$/,"")||"/";
+ if(path!=="/health" && req.method!=="OPTIONS"){const supplied=req.headers.get("X-MENEX-SECRET")||"";if(!env.CONNECT_SECRET||supplied!==env.CONNECT_SECRET)return fail("Bağlantı anahtarı geçersiz.",401);}
+ if(req.method==="OPTIONS")return new Response(null,{status:204});
+ if(req.method==="GET"&&path==="/health")return json({ok:true,service:"MENEX KEY API",version:"3.0.0",auth:"username-password-realtime-db"});
+
+ if(req.method==="POST"&&path==="/auth/register"){
+  const b=await readBody(req);const username=str(b.username,32)?b.username.trim():"";const password=str(b.password,128)?b.password:"";const ref=str(b.referenceCode,64)?b.referenceCode.trim().toUpperCase():"";
+  if(!/^[\p{L}\p{N}_\.]{3,24}$/u.test(username))return fail("Kullanıcı adı 3-24 karakter olmalı; harf, rakam, _ ve . kullanılabilir.");
+  if(password.length<8)return fail("Şifre en az 8 karakter olmalı.");if(!ref)return fail("Referans kodu gerekli.");
+  const uname=usernameKey(username),unameHash=await sha256(uname);const refTx=await tx<Obj>(env,`references/${ref}`,c=>c&&c.active===true&&Number(c.used||0)<Number(c.maxUses||0)?{...c,used:Number(c.used||0)+1}:null);if(!refTx.committed)return fail("Referans kodu geçersiz veya kullanım limiti dolmuş.",403);
+  const uid=crypto.randomUUID(),salt=randomHex(16),hash=await passwordHash(password,salt);
+  const reserved=await tx<string>(env,`usernames/${unameHash}`,c=>c===null?uid:null);if(!reserved.committed){await tx<Obj>(env,`references/${ref}`,c=>c?{...c,used:Math.max(0,Number(c.used||0)-1)}:null);return fail("Bu kullanıcı adı zaten alınmış.",409);}
+  try{await dbPut(env,`users/${uid}`,{username,usernameKey:uname,passwordHash:hash,passwordSalt:salt,balance:0,role:"user",banned:false,referenceCode:ref,createdAt:Date.now()});}
+  catch(e){await dbPut(env,`usernames/${unameHash}`,null);await tx<Obj>(env,`references/${ref}`,c=>c?{...c,used:Math.max(0,Number(c.used||0)-1)}:null);throw e;}
+  const session=randomHex(32),sessionHash=await sha256(session);await dbPut(env,`sessions/${sessionHash}`,{uid,createdAt:Date.now(),expiresAt:Date.now()+7*86400000});return json({ok:true,token:session,expiresIn:604800,uid,user:{username,balance:0,role:"user"}});
+ }
+ if(req.method==="POST"&&path==="/auth/login"){
+  const b=await readBody(req);if(!str(b.username,32)||!str(b.password,128))return fail("Kullanıcı adı ve şifre gerekli.");const unameHash=await sha256(usernameKey(b.username));const uid=await dbGet<string>(env,`usernames/${unameHash}`);if(!uid)return fail("Kullanıcı adı veya şifre hatalı.",401);const user=await dbGet<Obj>(env,`users/${uid}`);if(!user||user.banned)return fail("Hesap bulunamadı veya engellenmiş.",403);const hash=await passwordHash(b.password,user.passwordSalt);if(hash!==user.passwordHash)return fail("Kullanıcı adı veya şifre hatalı.",401);const token=randomHex(32);await dbPut(env,`sessions/${await sha256(token)}`,{uid,createdAt:Date.now(),expiresAt:Date.now()+7*86400000});return json({ok:true,token,expiresIn:604800,uid,user:{username:user.username,balance:user.balance,role:user.role}});
+ }
+ if(req.method==="POST"&&path==="/auth/logout"){const h=req.headers.get("Authorization")||"";if(h.startsWith("Bearer "))await dbPut(env,`sessions/${await sha256(h.slice(7))}`,null);return json({ok:true});}
+ if(req.method==="GET"&&path==="/me"){const u=await sessionUser(req,env);return json({ok:true,uid:u.uid,user:{username:u.user.username,balance:u.user.balance,role:u.user.role},admin:u.user.role==="admin"});}
+
+ if(req.method==="POST"&&path==="/admin/references"){const a=await adminUser(req,env),b=await readBody(req);const code=str(b.code,64)?b.code.trim().toUpperCase():"",maxUses=Number(b.maxUses);if(!code||!Number.isInteger(maxUses)||maxUses<1||maxUses>100000)return fail("Kod ve geçerli maxUses gerekli.");const r=await tx<Obj>(env,`references/${code}`,c=>c===null?{code,active:true,maxUses,used:0,createdAt:Date.now(),createdBy:a.uid}:null);if(!r.committed)return fail("Referans kodu zaten var.",409);await audit(env,a.uid,"reference.create",{code,maxUses});return json({ok:true,reference:r.value});}
+ if(req.method==="POST"&&path==="/admin/references/update"){const a=await adminUser(req,env),b=await readBody(req);if(!str(b.code,64))return fail("Kod gerekli.");const code=b.code.trim().toUpperCase();const r=await tx<Obj>(env,`references/${code}`,c=>c?{...c,...(typeof b.active==="boolean"?{active:b.active}:{}),...(Number.isInteger(b.maxUses)&&b.maxUses>=Number(c.used||0)?{maxUses:b.maxUses}:{})}:null);if(!r.value)return fail("Referans bulunamadı.",404);await audit(env,a.uid,"reference.update",{code});return json({ok:true,reference:r.value});}
+ if(req.method==="POST"&&path==="/admin/users/balance"){const a=await adminUser(req,env),b=await readBody(req);if(!str(b.uid,64)||!Number.isInteger(b.balance)||b.balance<0)return fail("UID ve geçerli bakiye gerekli.");const r=await tx<Obj>(env,`users/${b.uid}`,c=>c?{...c,balance:b.balance}:null);if(!r.value)return fail("Kullanıcı bulunamadı.",404);await audit(env,a.uid,"user.balance",{targetUid:b.uid,balance:b.balance});return json({ok:true,balance:r.value.balance});}
+ if(req.method==="POST"&&path==="/admin/users/ban"){const a=await adminUser(req,env),b=await readBody(req);if(!str(b.uid,64)||typeof b.banned!=="boolean")return fail("UID ve banned true/false gerekli.");const r=await tx<Obj>(env,`users/${b.uid}`,c=>c?{...c,banned:b.banned}:null);if(!r.value)return fail("Kullanıcı bulunamadı.",404);await audit(env,a.uid,"user.ban",{targetUid:b.uid,banned:b.banned});return json({ok:true,banned:r.value.banned});}
+ if(req.method==="POST"&&path==="/keys/create"){const u=await sessionUser(req,env),b=await readBody(req);if(!str(b.name,64))return fail("KEY adı gerekli.");const admin=u.user.role==="admin",days=Number(b.durationDays),limit=Number(b.limit??1);if(!Number.isInteger(days)||days<0||days>36500||!Number.isInteger(limit)||limit<1||limit>20)return fail("Süre veya cihaz limiti geçersiz.");if(!admin){const debit=await tx<Obj>(env,`users/${u.uid}`,c=>c&&!c.banned&&Number(c.balance||0)>=1?{...c,balance:Number(c.balance||0)-1}:null);if(!debit.committed)return fail("Yetersiz bakiye.",402);}const key=makeKey(),hash=await sha256(key),now=Date.now(),record={owner:u.uid,name:b.name.trim(),durationDays:days,createdAt:now,expiresAt:days===0?null:now+days*86400000,limit,hwids:{},status:"active",note:str(b.note,300)?b.note.trim():"",keyPreview:key.slice(-8)};try{await dbPut(env,`keys/${hash}`,record);}catch(e){if(!admin)await tx<Obj>(env,`users/${u.uid}`,c=>c?{...c,balance:Number(c.balance||0)+1}:null);throw e;}await audit(env,u.uid,"key.create",{keyHash:hash,name:record.name});return json({ok:true,key,details:{name:record.name,durationDays:days,expiresAt:record.expiresAt,limit}});}
+ if(req.method==="POST"&&path==="/admin/keys/revoke"){const a=await adminUser(req,env),b=await readBody(req);if(!keyString(b.key))return fail("KEY gerekli.");const hash=await sha256(b.key.trim());const r=await tx<Obj>(env,`keys/${hash}`,c=>c?{...c,status:"revoked",revokedAt:Date.now(),revokedBy:a.uid}:null);if(!r.value)return fail("KEY bulunamadı.",404);await audit(env,a.uid,"key.revoke",{keyHash:hash});return json({ok:true});}
+ if(req.method==="POST"&&path==="/admin/keys/hwid-reset"){const a=await adminUser(req,env),b=await readBody(req);if(!keyString(b.key))return fail("KEY gerekli.");const hash=await sha256(b.key.trim());const r=await tx<Obj>(env,`keys/${hash}`,c=>c?{...c,hwids:{},hwidResetAt:Date.now(),hwidResetBy:a.uid}:null);if(!r.value)return fail("KEY bulunamadı.",404);await audit(env,a.uid,"key.hwid_reset",{keyHash:hash});return json({ok:true});}
+ if(req.method==="POST"&&path==="/connect"){const b=await readBody(req);if(!keyString(b.key)||!str(b.deviceId,128))return fail("KEY ve deviceId gerekli.");if(!/^[a-fA-F0-9-]{16,128}$/.test(b.deviceId))return fail("Cihaz kimliği biçimi geçersiz.");const hash=await sha256(b.key.trim());const result=await tx<Obj>(env,`keys/${hash}`,c=>{if(!c||c.status!=="active"||(c.expiresAt&&Number(c.expiresAt)<=Date.now()))return null;const hwids=c.hwids&&typeof c.hwids==="object"?c.hwids:{};if(!hwids[b.deviceId]&&Object.keys(hwids).length>=Number(c.limit||1))return null;return{...c,hwids:{...hwids,[b.deviceId]:{firstSeenAt:hwids[b.deviceId]?.firstSeenAt||Date.now(),lastSeenAt:Date.now()}}};});const k=result.value;if(!result.committed||!k||k.status!=="active"||(k.expiresAt&&Number(k.expiresAt)<=Date.now()))return fail("KEY geçersiz, süresi dolmuş veya cihaz limiti dolu.",403);const session=randomHex(32);await dbPut(env,`sessions/${await sha256(session)}`,{uid:k.owner,keyHash:hash,deviceId:b.deviceId,createdAt:Date.now(),expiresAt:Date.now()+5*60000,kind:"game"});return json({ok:true,authorized:true,sessionToken:session,expiresIn:300,keyName:k.name,expiresAt:k.expiresAt??null});}
+ return fail("Endpoint bulunamadı.",404);
 }
-async function body(request: Request): Promise<Json> {
-  try { const x = await request.json(); return x && typeof x === "object" ? x as Json : {}; } catch { return {}; }
-}
-function requiredString(v: unknown, max = 512): v is string { return typeof v === "string" && v.trim().length > 0 && v.length <= max; }
-function adminSet(env: Env): Set<string> { return new Set((env.ADMIN_UIDS || "").split(",").map(x => x.trim()).filter(Boolean)); }
-
-async function sha256(value: string): Promise<string> {
-  const digest = await crypto.subtle.digest("SHA-256", enc.encode(value));
-  return [...new Uint8Array(digest)].map(x => x.toString(16).padStart(2, "0")).join("");
-}
-function makeKey(): string {
-  const bytes = crypto.getRandomValues(new Uint8Array(24));
-  const raw = [...bytes].map(x => x.toString(16).padStart(2, "0")).join("").toUpperCase();
-  return `MENEX-${raw.match(/.{1,8}/g)!.join("-")}`;
-}
-
-let cachedAdminToken: { token: string; expiresAt: number } | null = null;
-async function serviceToken(env: Env): Promise<string> {
-  if (cachedAdminToken && cachedAdminToken.expiresAt > Date.now() + 60_000) return cachedAdminToken.token;
-  const sa = JSON.parse(env.FIREBASE_SERVICE_ACCOUNT_JSON);
-  if (!sa.client_email || !sa.private_key || !sa.project_id) throw new Error("Service account secret is incomplete");
-  const now = Math.floor(Date.now() / 1000);
-  const header = strB64url(JSON.stringify({ alg: "RS256", typ: "JWT" }));
-  const claim = strB64url(JSON.stringify({ iss: sa.client_email, scope: "https://www.googleapis.com/auth/firebase.database https://www.googleapis.com/auth/userinfo.email", aud: "https://oauth2.googleapis.com/token", iat: now, exp: now + 3600 }));
-  const unsigned = `${header}.${claim}`;
-  const pem = sa.private_key.replace(/-----BEGIN PRIVATE KEY-----|-----END PRIVATE KEY-----|\s/g, "");
-  const binary = Uint8Array.from(atob(pem), c => c.charCodeAt(0));
-  const key = await crypto.subtle.importKey("pkcs8", binary, { name: "RSASSA-PKCS1-v1_5", hash: "SHA-256" }, false, ["sign"]);
-  const sig = new Uint8Array(await crypto.subtle.sign("RSASSA-PKCS1-v1_5", key, enc.encode(unsigned)));
-  const assertion = `${unsigned}.${b64url(sig)}`;
-  const tokenRes = await fetch("https://oauth2.googleapis.com/token", { method: "POST", headers: { "content-type": "application/x-www-form-urlencoded" }, body: new URLSearchParams({ grant_type: "urn:ietf:params:oauth:grant-type:jwt-bearer", assertion }) });
-  const tokenData = await tokenRes.json() as any;
-  if (!tokenRes.ok || !tokenData.access_token) throw new Error("Could not obtain Firebase service token");
-  cachedAdminToken = { token: tokenData.access_token, expiresAt: Date.now() + (tokenData.expires_in || 3600) * 1000 };
-  return tokenData.access_token;
-}
-
-function dbUrl(env: Env, path: string): string {
-  const base = env.FIREBASE_DATABASE_URL.replace(/\/$/, "");
-  return `${base}/${path.replace(/^\//, "")}.json`;
-}
-async function dbGet<T>(env: Env, path: string, etag = false): Promise<DbResult<T | null>> {
-  const token = await serviceToken(env);
-  const res = await fetch(dbUrl(env, path) + (etag ? "?print=silent" : ""), { headers: { Authorization: `Bearer ${token}`, ...(etag ? { "X-Firebase-ETag": "true" } : {}) } });
-  if (!res.ok) throw new Error(`Firebase read failed (${res.status})`);
-  return { value: await res.json() as T | null, etag: res.headers.get("ETag") };
-}
-async function dbPut(env: Env, path: string, value: unknown): Promise<void> {
-  const token = await serviceToken(env);
-  const res = await fetch(dbUrl(env, path), { method: "PUT", headers: { Authorization: `Bearer ${token}`, "content-type": "application/json" }, body: JSON.stringify(value) });
-  if (!res.ok) throw new Error(`Firebase write failed (${res.status})`);
-}
-async function dbPatch(env: Env, path: string, value: unknown): Promise<void> {
-  const token = await serviceToken(env);
-  const res = await fetch(dbUrl(env, path), { method: "PATCH", headers: { Authorization: `Bearer ${token}`, "content-type": "application/json" }, body: JSON.stringify(value) });
-  if (!res.ok) throw new Error(`Firebase update failed (${res.status})`);
-}
-async function dbTryTransaction<T>(env: Env, path: string, mutate: (current: T | null) => T | null): Promise<{ value: T | null; committed: boolean }> {
-  const token = await serviceToken(env);
-  for (let attempt = 0; attempt < 6; attempt++) {
-    const get = await fetch(dbUrl(env, path), { headers: { Authorization: `Bearer ${token}`, "X-Firebase-ETag": "true" } });
-    if (!get.ok) throw new Error(`Firebase transaction read failed (${get.status})`);
-    const current = await get.json() as T | null;
-    const etag = get.headers.get("ETag");
-    if (!etag) throw new Error("Firebase did not return an ETag");
-    const next = mutate(current);
-    if (next === null) return { value: current, committed: false };
-    const put = await fetch(dbUrl(env, path), { method: "PUT", headers: { Authorization: `Bearer ${token}`, "content-type": "application/json", "if-match": etag }, body: JSON.stringify(next) });
-    if (put.status === 412) continue;
-    if (!put.ok) throw new Error(`Firebase transaction write failed (${put.status})`);
-    return { value: next, committed: true };
-  }
-  throw new Error("Database is busy; retry the request");
-}
-async function dbTransaction<T>(env: Env, path: string, mutate: (current: T | null) => T | null): Promise<T | null> {
-  return (await dbTryTransaction(env, path, mutate)).value;
-}
-
-async function firebaseAuthLookup(env: Env, idToken: string): Promise<{ uid: string; email?: string }> {
-  const res = await fetch(`https://identitytoolkit.googleapis.com/v1/accounts:lookup?key=${encodeURIComponent(env.FIREBASE_API_KEY)}`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ idToken }) });
-  const data = await res.json() as any;
-  const user = data.users?.[0];
-  if (!res.ok || !user?.localId) throw new Error("Invalid or expired login token");
-  return { uid: user.localId, email: user.email };
-}
-async function auth(request: Request, env: Env): Promise<{ uid: string; email?: string }> {
-  const value = request.headers.get("Authorization") || "";
-  if (!value.startsWith("Bearer ")) throw new Error("Authorization token required");
-  return firebaseAuthLookup(env, value.slice(7));
-}
-async function isAdmin(request: Request, env: Env, uid: string): Promise<boolean> {
-  const user = await dbGet<Json>(env, `users/${uid}`);
-  return adminSet(env).has(uid) || user.value?.role === "admin";
-}
-async function adminAuth(request: Request, env: Env): Promise<{ uid: string; email?: string }> {
-  const u = await auth(request, env);
-  if (!await isAdmin(request, env, u.uid)) throw new Error("Admin permission required");
-  return u;
-}
-async function audit(env: Env, uid: string, action: string, detail: Json = {}) {
-  const id = crypto.randomUUID();
-  await dbPut(env, `audit/${id}`, { uid, action, detail, createdAt: Date.now() });
-}
-
-async function handle(request: Request, env: Env): Promise<Response> {
-  const url = new URL(request.url);
-  const path = url.pathname.replace(/\/$/, "") || "/";
-  if (request.method === "OPTIONS") return new Response(null, { status: 204 });
-  if (request.method === "GET" && path === "/health") return json({ ok: true, service: "MENEX KEY API", version: "1.0.0" });
-
-  if (request.method === "POST" && path === "/auth/register") {
-    const b = await body(request);
-    if (!requiredString(b.email, 254) || !requiredString(b.password, 128) || b.password.length < 8 || !requiredString(b.username, 32) || !requiredString(b.referenceCode, 64)) return fail("Email, kullanıcı adı, en az 8 karakterli şifre ve referans kodu gerekli.");
-    const refCode = b.referenceCode.trim().toUpperCase();
-    const refResult = await dbTryTransaction<Json>(env, `references/${refCode}`, cur => cur && cur.active === true && Number(cur.used || 0) < Number(cur.maxUses || 0) ? { ...cur, used: Number(cur.used || 0) + 1 } : null);
-    if (!refResult.committed) return fail("Referans kodu geçersiz veya kullanım sınırına ulaşmış.", 403);
-    const signup = await fetch(`https://identitytoolkit.googleapis.com/v1/accounts:signUp?key=${encodeURIComponent(env.FIREBASE_API_KEY)}`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ email: b.email.trim(), password: b.password, returnSecureToken: true }) });
-    const authData = await signup.json() as any;
-    if (!signup.ok || !authData.localId) {
-      await dbTransaction<Json>(env, `references/${refCode}`, cur => cur ? { ...cur, used: Math.max(0, Number(cur.used || 0) - 1) } : null);
-      return fail(authData.error?.message || "Kayıt oluşturulamadı.", 400);
-    }
-    await dbPut(env, `users/${authData.localId}`, { username: b.username.trim(), email: b.email.trim(), balance: 0, role: "user", banned: false, referenceId: refCode, createdAt: Date.now() });
-    return json({ ok: true, idToken: authData.idToken, refreshToken: authData.refreshToken, expiresIn: authData.expiresIn, uid: authData.localId });
-  }
-
-  if (request.method === "POST" && path === "/auth/login") {
-    const b = await body(request);
-    if (!requiredString(b.email, 254) || !requiredString(b.password, 128)) return fail("Email ve şifre gerekli.");
-    const res = await fetch(`https://identitytoolkit.googleapis.com/v1/accounts:signInWithPassword?key=${encodeURIComponent(env.FIREBASE_API_KEY)}`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ email: b.email.trim(), password: b.password, returnSecureToken: true }) });
-    const data = await res.json() as any;
-    if (!res.ok || !data.localId) return fail("E-posta veya şifre hatalı.", 401);
-    const user = await dbGet<Json>(env, `users/${data.localId}`);
-    if (!user.value || user.value.banned) return fail("Hesap bulunamadı veya engellenmiş.", 403);
-    return json({ ok: true, idToken: data.idToken, refreshToken: data.refreshToken, expiresIn: data.expiresIn, uid: data.localId, user: user.value });
-  }
-
-  if (request.method === "GET" && path === "/me") {
-    const u = await auth(request, env); const user = await dbGet<Json>(env, `users/${u.uid}`);
-    if (!user.value || user.value.banned) return fail("Hesap kullanılamıyor.", 403);
-    return json({ ok: true, uid: u.uid, user: user.value, admin: await isAdmin(request, env, u.uid) });
-  }
-
-  if (request.method === "POST" && path === "/admin/references") {
-    const a = await adminAuth(request, env); const b = await body(request);
-    const code = requiredString(b.code, 64) ? b.code.trim().toUpperCase() : "";
-    const maxUses = Number(b.maxUses);
-    if (!code || !Number.isInteger(maxUses) || maxUses < 1 || maxUses > 100000) return fail("Kod ve geçerli maxUses gerekli.");
-    const old = await dbGet<Json>(env, `references/${code}`);
-    if (old.value) return fail("Bu referans kodu zaten var.", 409);
-    await dbPut(env, `references/${code}`, { code, active: true, maxUses, used: 0, createdAt: Date.now(), createdBy: a.uid });
-    await audit(env, a.uid, "reference.create", { code, maxUses });
-    return json({ ok: true, code });
-  }
-
-  if (request.method === "POST" && path === "/admin/references/update") {
-    const a = await adminAuth(request, env); const b = await body(request);
-    if (!requiredString(b.code, 64)) return fail("Kod gerekli.");
-    const code = b.code.trim().toUpperCase();
-    const updated = await dbTransaction<Json>(env, `references/${code}`, cur => cur ? { ...cur, ...(typeof b.active === "boolean" ? { active: b.active } : {}), ...(Number.isInteger(b.maxUses) && b.maxUses >= Number(cur.used || 0) ? { maxUses: b.maxUses } : {}) } : null);
-    if (!updated) return fail("Referans bulunamadı.", 404);
-    await audit(env, a.uid, "reference.update", { code }); return json({ ok: true, reference: updated });
-  }
-
-  if (request.method === "POST" && path === "/admin/users/balance") {
-    const a = await adminAuth(request, env); const b = await body(request);
-    if (!requiredString(b.uid, 128) || !Number.isInteger(b.balance) || b.balance < 0) return fail("UID ve sıfır veya daha büyük tam sayı bakiye gerekli.");
-    const updated = await dbTransaction<Json>(env, `users/${b.uid}`, cur => cur ? { ...cur, balance: b.balance } : null);
-    if (!updated) return fail("Kullanıcı bulunamadı.", 404);
-    await audit(env, a.uid, "user.balance", { targetUid: b.uid, balance: b.balance }); return json({ ok: true, balance: updated.balance });
-  }
-
-  if (request.method === "POST" && path === "/admin/users/ban") {
-    const a = await adminAuth(request, env); const b = await body(request);
-    if (!requiredString(b.uid, 128) || typeof b.banned !== "boolean") return fail("UID ve banned true/false gerekli.");
-    const updated = await dbTransaction<Json>(env, `users/${b.uid}`, cur => cur ? { ...cur, banned: b.banned } : null);
-    if (!updated) return fail("Kullanıcı bulunamadı.", 404);
-    await audit(env, a.uid, "user.ban", { targetUid: b.uid, banned: b.banned }); return json({ ok: true, banned: updated.banned });
-  }
-
-  if (request.method === "POST" && path === "/keys/create") {
-    const u = await auth(request, env); const b = await body(request);
-    if (!requiredString(b.name, 64)) return fail("KEY adı gerekli.");
-    const user = await dbGet<Json>(env, `users/${u.uid}`);
-    if (!user.value || user.value.banned) return fail("Hesap kullanılamıyor.", 403);
-    const admin = await isAdmin(request, env, u.uid);
-    const durationDays = Number(b.durationDays); const limit = Number(b.limit ?? 1);
-    if (!Number.isInteger(durationDays) || durationDays < 0 || durationDays > 36500 || !Number.isInteger(limit) || limit < 1 || limit > 20) return fail("Süre veya cihaz limiti geçersiz.");
-    if (!admin) {
-      const debit = await dbTryTransaction<Json>(env, `users/${u.uid}`, cur => cur && !cur.banned && Number(cur.balance || 0) >= 1 ? { ...cur, balance: Number(cur.balance || 0) - 1 } : null);
-      if (!debit.committed) return fail("Yetersiz bakiye.", 402);
-    }
-    const key = makeKey(); const hash = await sha256(key); const now = Date.now();
-    const record = { owner: u.uid, name: b.name.trim(), durationDays, createdAt: now, expiresAt: durationDays === 0 ? null : now + durationDays * 86400000, limit, hwids: {}, status: "active", note: requiredString(b.note, 300) ? b.note.trim() : "", keyPreview: key.slice(-8) };
-    try { await dbPut(env, `keys/${hash}`, record); }
-    catch (e) { if (!admin) await dbTransaction<Json>(env, `users/${u.uid}`, cur => cur ? { ...cur, balance: Number(cur.balance || 0) + 1 } : null); throw e; }
-    await audit(env, u.uid, "key.create", { keyHash: hash, name: record.name });
-    return json({ ok: true, key, details: { name: record.name, durationDays, expiresAt: record.expiresAt, limit } });
-  }
-
-  if (request.method === "POST" && path === "/admin/keys/revoke") {
-    const a = await adminAuth(request, env); const b = await body(request);
-    if (!requiredString(b.key, 160)) return fail("KEY gerekli.");
-    const hash = await sha256(b.key.trim());
-    const updated = await dbTransaction<Json>(env, `keys/${hash}`, cur => cur ? { ...cur, status: "revoked", revokedAt: Date.now(), revokedBy: a.uid } : null);
-    if (!updated) return fail("KEY bulunamadı.", 404);
-    await audit(env, a.uid, "key.revoke", { keyHash: hash }); return json({ ok: true });
-  }
-
-  if (request.method === "POST" && path === "/admin/keys/hwid-reset") {
-    const a = await adminAuth(request, env); const b = await body(request);
-    if (!requiredString(b.key, 160)) return fail("KEY gerekli.");
-    const hash = await sha256(b.key.trim());
-    const updated = await dbTransaction<Json>(env, `keys/${hash}`, cur => cur ? { ...cur, hwids: {}, hwidResetAt: Date.now(), hwidResetBy: a.uid } : null);
-    if (!updated) return fail("KEY bulunamadı.", 404);
-    await audit(env, a.uid, "key.hwid_reset", { keyHash: hash }); return json({ ok: true });
-  }
-
-  if (request.method === "POST" && path === "/connect") {
-    const b = await body(request);
-    if (!requiredString(b.key, 160) || !requiredString(b.deviceId, 128) || !requiredString(b.appId, 128)) return fail("KEY, deviceId ve appId gerekli.");
-    if (b.appId !== env.APP_ID) return fail("Uygulama kimliği geçersiz.", 403);
-    if (!/^[a-fA-F0-9-]{16,128}$/.test(b.deviceId)) return fail("Cihaz kimliği biçimi geçersiz.");
-    const hash = await sha256(b.key.trim());
-    const keyResult = await dbTryTransaction<Json>(env, `keys/${hash}`, cur => {
-      if (!cur || cur.status !== "active" || (cur.expiresAt && Number(cur.expiresAt) <= Date.now())) return null;
-      const hwids = cur.hwids && typeof cur.hwids === "object" ? cur.hwids : {};
-      if (!hwids[b.deviceId] && Object.keys(hwids).length >= Number(cur.limit || 1)) return null;
-      return { ...cur, hwids: { ...hwids, [b.deviceId]: { firstSeenAt: hwids[b.deviceId]?.firstSeenAt || Date.now(), lastSeenAt: Date.now() } } };
-    });
-    const key = keyResult.value;
-    if (!keyResult.committed || !key || key.status !== "active" || (key.expiresAt && Number(key.expiresAt) <= Date.now())) return fail("KEY geçersiz, süresi dolmuş veya cihaz limiti dolu.", 403);
-    const session = crypto.randomUUID();
-    await dbPut(env, `sessions/${await sha256(session)}`, { keyHash: hash, deviceId: b.deviceId, createdAt: Date.now(), expiresAt: Date.now() + 5 * 60_000 });
-    return json({ ok: true, authorized: true, sessionToken: session, expiresIn: 300, keyName: key.name, expiresAt: key.expiresAt ?? null });
-  }
-
-  return fail("Endpoint bulunamadı.", 404);
-}
-
-export default {
-  async fetch(request: Request, env: Env): Promise<Response> {
-    const headers = cors(request, env);
-    try {
-      if (request.method === "OPTIONS") return withCors(new Response(null, { status: 204 }), headers);
-      const response = await handle(request, env);
-      return withCors(response, headers);
-    } catch (error) {
-      const message = error instanceof Error ? error.message : "Unexpected server error";
-      return withCors(fail(message, 500), headers);
-    }
-  }
-};
+export default {async fetch(req:Request,env:Env){const h=cors(req,env);try{if(req.method==="OPTIONS")return merge(new Response(null,{status:204}),h);return merge(await handle(req,env),h);}catch(e){const m=e instanceof Error?e.message:"Sunucu hatası";return merge(fail(m,500),h);}}};
