@@ -26,7 +26,7 @@ const unb64u=(s:string)=>{const x=atob(s.replace(/-/g,"+").replace(/_/g,"/"));re
 async function hash(v:string){const d=await crypto.subtle.digest("SHA-256",te.encode(v));return [...new Uint8Array(d)].map(x=>x.toString(16).padStart(2,"0")).join("");}
 async function passwordHash(password:string,salt:string){
  const key=await crypto.subtle.importKey("raw",te.encode(password),"PBKDF2",false,["deriveBits"]);
- const bits=await crypto.subtle.deriveBits({name:"PBKDF2",salt:te.encode(salt),iterations:210000,hash:"SHA-256"},key,256);
+ const bits=await crypto.subtle.deriveBits({name:"PBKDF2",salt:te.encode(salt),iterations:100000,hash:"SHA-256"},key,256);
  return b64u(new Uint8Array(bits));
 }
 async function hmac(secret:string,data:string){
