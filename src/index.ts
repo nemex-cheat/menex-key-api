@@ -9,7 +9,7 @@ interface Env {
 }
 type SA = { client_email: string; private_key: string; token_uri?: string };
 type User = { username: string; usernameLower: string; passwordHash: string; salt: string; balance: number; role: "user"|"admin"; banned: boolean; createdAt: number; referenceCode?: string };
-type KeyRecord = { name: string; active: boolean; status: string; expiresAt: number|null; durationDays: number; limit: number; devices: string[]; owner: string; note: string; createdAt: number };
+type KeyRecord = { name: string; active: boolean; status: string; expiresAt: number|null; durationDays: number; limit: number; devices: string[]; hwids?: string[]; owner: string; note: string; createdAt: number };
 const te = new TextEncoder();
 const json = (data: unknown, status=200, origin="*") => new Response(JSON.stringify(data), {status, headers:{
   "content-type":"application/json; charset=utf-8","cache-control":"no-store",
@@ -132,7 +132,7 @@ async function handle(req:Request,env:Env):Promise<Response>{
   const b=await body(req),code=String(b?.code||"").trim().toUpperCase(),maxUses=Math.max(1,Math.min(10000,Number(b?.maxUses)||1));
   if(!/^[A-Z0-9_-]{4,64}$/.test(code))return fail("Referans kodu 4-64 karakter olmalı.",400,origin);
   const h=await hash(code);if(await get(env,"references/"+h))return fail("Bu referans kodu zaten var.",409,origin);
-  await put(env,"references/"+h,{active:true,uses:0,maxUses,createdAt:Date.now(),createdBy:x.uid});
+  await put(env,"references/"+h,{active:true,uses:0,maxUses,createdAt:Date.now(),createdBy:"reference-admin-secret"});
   return json({ok:true,message:"Referans kodu oluşturuldu.",code},201,origin);
  }
  if(p==="/admin/users/balance"){
@@ -167,7 +167,7 @@ async function handle(req:Request,env:Env):Promise<Response>{
 async function connect(req:Request,env:Env,origin:string){
  if(req.method!=="POST")return fail("POST gerekli.",405,origin);
  const b=await body(req),key=String(b?.key||"").trim(),deviceId=String(b?.deviceId||"").trim();
- if(key.length<8||key.length>256||!/^[a-zA-Z0-9._:-]{8,128}$/.test(deviceId))return json({ok:false,authorized:false,error:"KEY veya cihaz kimliği geçersiz."},400,{});
+ if(key.length<8||key.length>256||!/^[a-zA-Z0-9._:-]{8,128}$/.test(deviceId))return json({ok:false,authorized:false,error:"KEY veya cihaz kimliği geçersiz."},400,origin);
  const path="keys/"+await hash(key),r=await fb(env,path,{headers:{"X-Firebase-ETag":"true"}});
  if(!r.ok)return fail("Veritabanı sorgusu başarısız.",502,origin);
  const rec=await r.json() as KeyRecord|null,etag=r.headers.get("ETag");
