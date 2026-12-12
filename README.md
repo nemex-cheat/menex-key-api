@@ -1,31 +1,51 @@
-# MENEX KEY API v4
+# MENEX KEY API v6
 
-Cloudflare Worker API + Firebase Realtime Database REST. Browser panel routes use username/password sessions stored in RTDB. The shared `CONNECT_SECRET` is required only for the native `/connect` route; it is never sent to browser JavaScript.
+Cloudflare Worker + Firebase Realtime Database REST API.
 
-## Cloudflare production variables
+## Required Worker variables/secrets
+
 - `FIREBASE_DATABASE_URL` (Variable): `https://plane-gr-default-rtdb.firebaseio.com`
 - `FIREBASE_PROJECT_ID` (Variable): `plane-gr`
+- `FIREBASE_SERVICE_ACCOUNT_JSON` (Secret): entire downloaded Firebase service-account JSON contents
 - `ALLOWED_ORIGIN` (Variable): `https://menexpanel.vercel.app`
-- `CONNECT_SECRET` (Secret): keep the existing secret in Worker secrets; do not put it in the panel.
 
-`FIREBASE_API_KEY` is not required by the unauthenticated Realtime Database REST calls in this version. No Firebase Auth or service account is used.
+No Firebase Authentication is used for end-user accounts in this API.
+The service account is only the server-to-Firebase credential. Never put it in GitHub, HTML, JavaScript served to browsers, or the Android .so.
 
-## Deploy
-```sh
+## Firebase Rules
+
+Use locked rules:
+```json
+{
+  "rules": {
+    ".read": false,
+    ".write": false
+  }
+}
+```
+
+## Build / deploy
+
+```bash
 npm install
 npm run typecheck
 npx wrangler deploy
 ```
 
-## Routes
-- `GET /health` public health check
-- `POST /auth/register` username/password/reference registration
-- `POST /auth/login`
-- `POST /auth/logout`
-- `GET /me`
-- `POST /keys/create`
-- Admin routes require a session whose `users/{uid}.role` is `admin`
-- `POST /connect` requires `X-MENEX-SECRET`, key, and deviceId
+## Endpoint
 
-## Important
-This version assumes public RTDB rules. Anyone can bypass this Worker and directly read/write public RTDB data. Do not use public write rules for valuable licenses, balances, or credentials in production. The shared secret in a distributed native binary can be extracted; use it as an additional gate, not as the sole security boundary.
+`POST /connect`
+```json
+{ "key": "MENEX-XXXX", "deviceId": "device-id-12345678" }
+```
+
+The API hashes the submitted KEY with SHA-256 and reads only `keys/{hash}`.
+Expected key record fields:
+- `active: true` (or `status: "active"`)
+- `expiresAt`: Unix milliseconds, or null/0 for no expiry
+- `limit`: maximum devices
+- `devices`: array of device IDs (or legacy `hwids`)
+
+This API is the license-validation service only. It does not create keys, change balances, register users, or provide admin endpoints. The management panel needs a separate authenticated API implementation.
+
+Important: `FIREBASE_SERVICE_ACCOUNT_JSON` must be entered as a Cloudflare Secret. Do not upload the private JSON to GitHub or share it in chat.
