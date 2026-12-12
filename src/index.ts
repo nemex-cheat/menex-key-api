@@ -3,7 +3,8 @@ interface Env {
   FIREBASE_PROJECT_ID: string;
   FIREBASE_SERVICE_ACCOUNT_JSON: string;
   ALLOWED_ORIGIN: string;
-  SESSION_SECRET: string;
+  SESSION_PRIVATE_KEY_PEM: string;
+  SESSION_PUBLIC_KEY_PEM: string;
   REFERENCE_ADMIN_SECRET: string;
   ADMIN_BOOTSTRAP_SECRET: string;
 }
@@ -52,12 +53,71 @@ async function hash(v: string) {
   return [...new Uint8Array(d)].map(x => x.toString(16).padStart(2, "0")).join("");
 }
 
-function getSessionSecret(env: Env): string {
-  const secret = env.SESSION_SECRET;
-  if (typeof secret !== "string" || secret.trim().length < 32) {
-    throw new Error("SESSION_SECRET Worker ortamında eksik veya 32 karakterden kısa. Cloudflare > Worker > Settings > Variables and Secrets > Production bölümünü kontrol edin ve yeni deployment yapın.");
+function pemToBytes(pem: string, label: string): Uint8Array {
+  if (typeof pem !== "string" || !pem.includes("-----BEGIN " + label + "-----")) {
+    throw new Error(label + " Worker Secret eksik veya PEM biçimi hatalı.");
   }
-  return secret.trim();
+  const body = pem
+    .replace("-----BEGIN " + label + "-----", "")
+    .replace("-----END " + label + "-----", "")
+    .replace(/\\s/g, "");
+  if (!body) throw new Error(label + " anahtarı boş.");
+  const binary = atob(body);
+  return Uint8Array.from(binary, c => c.charCodeAt(0));
+}
+
+async function importSessionPrivateKey(env: Env): Promise<CryptoKey> {
+  const der = pemToBytes(env.SESSION_PRIVATE_KEY_PEM, "PRIVATE KEY");
+  return crypto.subtle.importKey(
+    "pkcs8", der, { name: "Ed25519" }, false, ["sign"]
+  );
+}
+
+async function importSessionPublicKey(env: Env): Promise<CryptoKey> {
+  const der = pemToBytes(env.SESSION_PUBLIC_KEY_PEM, "PUBLIC KEY");
+  return crypto.subtle.importKey(
+    "spki", der, { name: "Ed25519" }, false, ["verify"]
+  );
+}
+
+async function makeToken(env: Env, uid: string) {
+  const payload = b64u(JSON.stringify({ uid, exp: Date.now() + 30 * 60 * 1000 }));
+  const key = await importSessionPrivateKey(env);
+  const signature = new Uint8Array(
+    await crypto.subtle.sign({ name: "Ed25519" }, key, te.encode(payload))
+  );
+  return payload + "." + b64u(signature);
+}
+
+async function verifyToken(env: Env, req: Request) {
+  const raw = req.headers.get("authorization") || "";
+  const token = raw.startsWith("Bearer ") ? raw.slice(7) : "";
+  const [payload, signature, extra] = token.split(".");
+  if (!payload || !signature || extra !== undefined) {
+    throw new Error("Oturum bulunamadı. Yeniden giriş yap.");
+  }
+
+  let data: any;
+  try {
+    data = JSON.parse(new TextDecoder().decode(unb64u(payload)));
+  } catch {
+    throw new Error("Oturum bozuk.");
+  }
+  if (!data.uid || !Number.isFinite(data.exp) || data.exp < Date.now()) {
+    throw new Error("Oturum süresi dolmuş.");
+  }
+
+  let valid = false;
+  try {
+    const key = await importSessionPublicKey(env);
+    valid = await crypto.subtle.verify(
+      { name: "Ed25519" }, key, unb64u(signature), te.encode(payload)
+    );
+  } catch {
+    throw new Error("Oturum imza anahtarı Worker ortamında eksik veya hatalı.");
+  }
+  if (!valid) throw new Error("Oturum geçersiz. Yeniden giriş yap.");
+  return String(data.uid);
 }
 
 async function passwordHash(password: string, salt: string) {
@@ -68,20 +128,6 @@ async function passwordHash(password: string, salt: string) {
     256
   );
   return b64u(new Uint8Array(bits));
-}
-
-async function hmac(secret: string, data: string) {
-  if (typeof secret !== "string" || secret.trim().length < 32) {
-    throw new Error("SESSION_SECRET boş veya geçersiz.");
-  }
-  const key = await crypto.subtle.importKey(
-    "raw",
-    te.encode(secret),
-    { name: "HMAC", hash: "SHA-256" },
-    false,
-    ["sign"]
-  );
-  return b64u(new Uint8Array(await crypto.subtle.sign("HMAC", key, te.encode(data))));
 }
 
 async function makeToken(env: Env, uid: string) {
@@ -242,13 +288,16 @@ async function handle(req: Request, env: Env): Promise<Response> {
   const p = u.pathname.replace(/\/+$/, "") || "/";
 
   if (p === "/health" && req.method === "GET") {
-    const secret = typeof env.SESSION_SECRET === "string" ? env.SESSION_SECRET.trim() : "";
+    const privateLoaded = typeof env.SESSION_PRIVATE_KEY_PEM === "string" &&
+      env.SESSION_PRIVATE_KEY_PEM.includes("-----BEGIN PRIVATE KEY-----");
+    const publicLoaded = typeof env.SESSION_PUBLIC_KEY_PEM === "string" &&
+      env.SESSION_PUBLIC_KEY_PEM.includes("-----BEGIN PUBLIC KEY-----");
     return json({
       ok: true,
       service: "MENEX KEY API",
-      version: "7.3.1",
-      sessionSecretLoaded: secret.length >= 32,
-      sessionSecretLength: secret.length
+      version: "8.0.0",
+      sessionSigningKeyLoaded: privateLoaded,
+      sessionVerificationKeyLoaded: publicLoaded
     }, 200, origin);
   }
 
