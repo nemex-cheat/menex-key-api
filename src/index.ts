@@ -53,19 +53,38 @@ async function hash(v: string) {
   return [...new Uint8Array(d)].map(x => x.toString(16).padStart(2, "0")).join("");
 }
 
-function pemToBytes(pem: string, label: string): Uint8Array {
-  if (typeof pem !== "string" || !pem.includes("-----BEGIN " + label + "-----")) {
-    throw new Error(label + " Worker Secret eksik veya PEM biçimi hatalı.");
+function pemToBytes(input: string, label: string): Uint8Array {
+  if (typeof input !== "string" || !input.trim()) {
+    throw new Error(label + " Worker Secret bulunamadı veya boş.");
   }
-  const body = pem
-    .replace("-----BEGIN " + label + "-----", "")
-    .replace("-----END " + label + "-----", "")
-    .replace(/\s/g, "");
-  if (!body) throw new Error(label + " anahtarı boş.");
-  const binary = atob(body);
-  return Uint8Array.from(binary, c => c.charCodeAt(0));
-}
 
+  // Accept standard PEM, PEM with literal escaped newlines, or raw base64 DER.
+  const normalized = input.trim().replace(/\\n/g, "\n").replace(/\r/g, "");
+  const begin = "-----BEGIN " + label + "-----";
+  const finish = "-----END " + label + "-----";
+
+  let base64: string;
+  if (normalized.includes(begin) && normalized.includes(finish)) {
+    base64 = normalized
+      .replace(begin, "")
+      .replace(finish, "")
+      .replace(/\s/g, "");
+  } else {
+    // Raw base64 is also accepted, so users do not need to paste PEM headers.
+    base64 = normalized.replace(/\s/g, "");
+  }
+
+  if (!base64 || !/^[A-Za-z0-9+/]+={0,2}$/.test(base64)) {
+    throw new Error(label + " anahtarının içeriği geçersiz. PEM'in tamamını veya yalnızca Base64 DER içeriğini girin.");
+  }
+
+  try {
+    const binary = atob(base64);
+    return Uint8Array.from(binary, c => c.charCodeAt(0));
+  } catch {
+    throw new Error(label + " anahtarı Base64 olarak çözülemedi.");
+  }
+}
 function toArrayBuffer(bytes: Uint8Array): ArrayBuffer {
   const copy = new Uint8Array(bytes.byteLength);
   copy.set(bytes);
@@ -261,16 +280,18 @@ async function handle(req: Request, env: Env): Promise<Response> {
   const p = u.pathname.replace(/\/+$/, "") || "/";
 
   if (p === "/health" && req.method === "GET") {
-    const privateLoaded = typeof env.SESSION_PRIVATE_KEY_PEM === "string" &&
-      env.SESSION_PRIVATE_KEY_PEM.includes("-----BEGIN PRIVATE KEY-----");
-    const publicLoaded = typeof env.SESSION_PUBLIC_KEY_PEM === "string" &&
-      env.SESSION_PUBLIC_KEY_PEM.includes("-----BEGIN PUBLIC KEY-----");
+    const privateValue = typeof env.SESSION_PRIVATE_KEY_PEM === "string" ? env.SESSION_PRIVATE_KEY_PEM.trim() : "";
+    const publicValue = typeof env.SESSION_PUBLIC_KEY_PEM === "string" ? env.SESSION_PUBLIC_KEY_PEM.trim() : "";
     return json({
       ok: true,
       service: "MENEX KEY API",
-      version: "8.0.1",
-      sessionSigningKeyLoaded: privateLoaded,
-      sessionVerificationKeyLoaded: publicLoaded
+      version: "8.0.2",
+      sessionSigningKeyLoaded: privateValue.length > 0,
+      sessionSigningKeyLength: privateValue.length,
+      sessionSigningKeyHasPemHeader: privateValue.replace(/\\n/g, "\n").includes("-----BEGIN PRIVATE KEY-----"),
+      sessionVerificationKeyLoaded: publicValue.length > 0,
+      sessionVerificationKeyLength: publicValue.length,
+      sessionVerificationKeyHasPemHeader: publicValue.replace(/\\n/g, "\n").includes("-----BEGIN PUBLIC KEY-----")
     }, 200, origin);
   }
 
