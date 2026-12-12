@@ -60,21 +60,27 @@ function pemToBytes(pem: string, label: string): Uint8Array {
   const body = pem
     .replace("-----BEGIN " + label + "-----", "")
     .replace("-----END " + label + "-----", "")
-    .replace(/\\s/g, "");
+    .replace(/\s/g, "");
   if (!body) throw new Error(label + " anahtarı boş.");
   const binary = atob(body);
   return Uint8Array.from(binary, c => c.charCodeAt(0));
 }
 
+function toArrayBuffer(bytes: Uint8Array): ArrayBuffer {
+  const copy = new Uint8Array(bytes.byteLength);
+  copy.set(bytes);
+  return copy.buffer;
+}
+
 async function importSessionPrivateKey(env: Env): Promise<CryptoKey> {
-  const der = pemToBytes(env.SESSION_PRIVATE_KEY_PEM, "PRIVATE KEY");
+  const der = toArrayBuffer(pemToBytes(env.SESSION_PRIVATE_KEY_PEM, "PRIVATE KEY"));
   return crypto.subtle.importKey(
     "pkcs8", der, { name: "Ed25519" }, false, ["sign"]
   );
 }
 
 async function importSessionPublicKey(env: Env): Promise<CryptoKey> {
-  const der = pemToBytes(env.SESSION_PUBLIC_KEY_PEM, "PUBLIC KEY");
+  const der = toArrayBuffer(pemToBytes(env.SESSION_PUBLIC_KEY_PEM, "PUBLIC KEY"));
   return crypto.subtle.importKey(
     "spki", der, { name: "Ed25519" }, false, ["verify"]
   );
@@ -128,39 +134,6 @@ async function passwordHash(password: string, salt: string) {
     256
   );
   return b64u(new Uint8Array(bits));
-}
-
-async function makeToken(env: Env, uid: string) {
-  const secret = getSessionSecret(env);
-  const payload = b64u(JSON.stringify({ uid, exp: Date.now() + 7 * 86400000 }));
-  return payload + "." + await hmac(secret, payload);
-}
-
-async function verifyToken(env: Env, req: Request) {
-  const secret = getSessionSecret(env);
-  const raw = req.headers.get("authorization") || "";
-  const token = raw.startsWith("Bearer ") ? raw.slice(7) : "";
-  const [p, s] = token.split(".");
-  if (!p || !s) throw new Error("Oturum bulunamadı. Yeniden giriş yap.");
-
-  const expected = await hmac(secret, p);
-  // Cloudflare Workers SubtleCrypto does not expose timingSafeEqual.
-  // Compare fixed-length HMAC strings without an early character-by-character exit.
-  let diff = s.length ^ expected.length;
-  const maxLength = Math.max(s.length, expected.length);
-  for (let i = 0; i < maxLength; i++) {
-    diff |= (s.charCodeAt(i) || 0) ^ (expected.charCodeAt(i) || 0);
-  }
-  if (diff !== 0) throw new Error("Oturum geçersiz. Yeniden giriş yap.");
-
-  let data: any;
-  try {
-    data = JSON.parse(new TextDecoder().decode(unb64u(p)));
-  } catch {
-    throw new Error("Oturum bozuk.");
-  }
-  if (!data.uid || data.exp < Date.now()) throw new Error("Oturum süresi dolmuş.");
-  return String(data.uid);
 }
 
 let cachedGoogleToken = "";
@@ -295,7 +268,7 @@ async function handle(req: Request, env: Env): Promise<Response> {
     return json({
       ok: true,
       service: "MENEX KEY API",
-      version: "8.0.0",
+      version: "8.0.1",
       sessionSigningKeyLoaded: privateLoaded,
       sessionVerificationKeyLoaded: publicLoaded
     }, 200, origin);
