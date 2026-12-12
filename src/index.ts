@@ -98,13 +98,14 @@ async function verifyToken(env: Env, req: Request) {
   if (!p || !s) throw new Error("Oturum bulunamadı. Yeniden giriş yap.");
 
   const expected = await hmac(secret, p);
-  const a = te.encode(s);
-  const b = te.encode(expected);
-  if (a.length !== b.length || !crypto.subtle.timingSafeEqual) {
-    if (s !== expected) throw new Error("Oturum geçersiz. Yeniden giriş yap.");
-  } else if (!crypto.subtle.timingSafeEqual(a, b)) {
-    throw new Error("Oturum geçersiz. Yeniden giriş yap.");
+  // Cloudflare Workers SubtleCrypto does not expose timingSafeEqual.
+  // Compare fixed-length HMAC strings without an early character-by-character exit.
+  let diff = s.length ^ expected.length;
+  const maxLength = Math.max(s.length, expected.length);
+  for (let i = 0; i < maxLength; i++) {
+    diff |= (s.charCodeAt(i) || 0) ^ (expected.charCodeAt(i) || 0);
   }
+  if (diff !== 0) throw new Error("Oturum geçersiz. Yeniden giriş yap.");
 
   let data: any;
   try {
