@@ -1,8 +1,0 @@
-name = "menex-key-api"
-main = "src/index.ts"
-compatibility_date = "2026-12-12"
-workers_dev = true
-
-[vars]
-APP_ID = "MENEX-ANDROID-APP"
-ALLOWED_ORIGIN = "https://YOUR-RENDER-SITE.onrender.com"
