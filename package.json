@@ -1,6 +1,6 @@
 {
-  "name": "menex-key-api-v6",
-  "version": "1.0.0",
+  "name": "menex-key-api",
+  "version": "2.0.0",
   "private": true,
   "type": "module",
   "scripts": {

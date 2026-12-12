@@ -5,4 +5,4 @@ compatibility_date = "2026-12-12"
 [vars]
 FIREBASE_DATABASE_URL = "https://plane-gr-default-rtdb.firebaseio.com"
 FIREBASE_PROJECT_ID = "plane-gr"
-ALLOWED_ORIGIN = "https://menexpanel.vercel.app"
+ALLOWED_ORIGIN = "https://menexkey.vercel.app"
