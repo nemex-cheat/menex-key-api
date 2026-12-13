@@ -3,7 +3,7 @@ interface Env {
   FIREBASE_PROJECT_ID: string;
   FIREBASE_SERVICE_ACCOUNT_JSON: string;
   ALLOWED_ORIGIN: string;
-  SESSION_PRIVATE_KEY_PEM: string;
+  SESSION_SIGNING_PRIVATE_KEY_PEM: string;
   SESSION_PUBLIC_KEY_PEM: string;
   REFERENCE_ADMIN_SECRET: string;
   ADMIN_BOOTSTRAP_SECRET: string;
@@ -92,7 +92,7 @@ function toArrayBuffer(bytes: Uint8Array): ArrayBuffer {
 }
 
 async function importSessionPrivateKey(env: Env): Promise<CryptoKey> {
-  const der = toArrayBuffer(pemToBytes(env.SESSION_PRIVATE_KEY_PEM, "PRIVATE KEY"));
+  const der = toArrayBuffer(pemToBytes(env.SESSION_SIGNING_PRIVATE_KEY_PEM, "PRIVATE KEY"));
   return crypto.subtle.importKey(
     "pkcs8", der, { name: "Ed25519" }, false, ["sign"]
   );
@@ -221,6 +221,12 @@ async function get<T>(env: Env, path: string): Promise<T | null> {
   return await r.json() as T | null;
 }
 
+async function getWithEtag<T>(env: Env, path: string): Promise<{ value: T | null; etag: string | null }> {
+  const r = await fb(env, path, { headers: { "X-Firebase-ETag": "true" } });
+  if (!r.ok) throw new Error("Firebase ETag okuma hatası " + r.status);
+  return { value: await r.json() as T | null, etag: r.headers.get("ETag") };
+}
+
 async function put(env: Env, path: string, value: unknown) {
   const r = await fb(env, path, { method: "PUT", body: JSON.stringify(value) });
   if (!r.ok) throw new Error("Firebase yazma hatası " + r.status);
@@ -236,7 +242,11 @@ async function patch(env: Env, path: string, value: unknown) {
 function originFor(req: Request, env: Env) {
   const o = req.headers.get("Origin") || "";
   if (!o) return "*";
-  return o === env.ALLOWED_ORIGIN ? o : "";
+  const allowed = String(env.ALLOWED_ORIGIN || "")
+    .split(",")
+    .map(x => x.trim().replace(/\/$/, ""))
+    .filter(Boolean);
+  return allowed.includes(o.replace(/\/$/, "")) ? o : "";
 }
 
 async function body(req: Request) {
@@ -280,18 +290,31 @@ async function handle(req: Request, env: Env): Promise<Response> {
   const p = u.pathname.replace(/\/+$/, "") || "/";
 
   if (p === "/health" && req.method === "GET") {
-    const privateValue = typeof env.SESSION_PRIVATE_KEY_PEM === "string" ? env.SESSION_PRIVATE_KEY_PEM.trim() : "";
+    const privateValue = typeof env.SESSION_SIGNING_PRIVATE_KEY_PEM === "string" ? env.SESSION_SIGNING_PRIVATE_KEY_PEM.trim() : "";
     const publicValue = typeof env.SESSION_PUBLIC_KEY_PEM === "string" ? env.SESSION_PUBLIC_KEY_PEM.trim() : "";
+    let sessionKeyPairValid = false;
+    if (privateValue && publicValue) {
+      try {
+        const privateKey = await importSessionPrivateKey(env);
+        const publicKey = await importSessionPublicKey(env);
+        const probe = te.encode("MENEX-KEY-SESSION-KEY-PAIR-CHECK");
+        const signature = await crypto.subtle.sign({ name: "Ed25519" }, privateKey, probe);
+        sessionKeyPairValid = await crypto.subtle.verify({ name: "Ed25519" }, publicKey, signature, probe);
+      } catch {
+        sessionKeyPairValid = false;
+      }
+    }
     return json({
       ok: true,
       service: "MENEX KEY API",
-      version: "8.0.2",
+      version: "8.1.0",
       sessionSigningKeyLoaded: privateValue.length > 0,
       sessionSigningKeyLength: privateValue.length,
       sessionSigningKeyHasPemHeader: privateValue.replace(/\\n/g, "\n").includes("-----BEGIN PRIVATE KEY-----"),
       sessionVerificationKeyLoaded: publicValue.length > 0,
       sessionVerificationKeyLength: publicValue.length,
-      sessionVerificationKeyHasPemHeader: publicValue.replace(/\\n/g, "\n").includes("-----BEGIN PUBLIC KEY-----")
+      sessionVerificationKeyHasPemHeader: publicValue.replace(/\\n/g, "\n").includes("-----BEGIN PUBLIC KEY-----"),
+      sessionKeyPairValid
     }, 200, origin);
   }
 
@@ -317,8 +340,21 @@ async function handle(req: Request, env: Env): Promise<Response> {
     }
 
     const usernameHash = await hash(lower);
-    const existing = await get<any>(env, "usernames/" + usernameHash);
-    if (existing) return fail("Bu kullanıcı adı zaten kullanılıyor.", 409, origin);
+    const indexPath = "usernames/" + usernameHash;
+    const index = await getWithEtag<string>(env, indexPath);
+    if (index.value) {
+      const indexedUser = await get<User>(env, "users/" + index.value);
+      if (indexedUser) return fail("Bu kullanıcı adı zaten kullanılıyor.", 409, origin);
+
+      // Sahipsiz indeks kaydını yalnızca okuduğumuz ETag hâlâ geçerliyse temizle.
+      if (!index.etag) return fail("Kullanıcı adı kaydı güvenli biçimde kontrol edilemedi.", 502, origin);
+      const cleanup = await fb(env, indexPath, {
+        method: "DELETE",
+        headers: { "if-match": index.etag }
+      });
+      if (cleanup.status === 412) return fail("Kullanıcı adı kaydı aynı anda değişti. Tekrar dene.", 409, origin);
+      if (!cleanup.ok) return fail("Eski kullanıcı adı kaydı temizlenemedi.", 502, origin);
+    }
 
     const uid = crypto.randomUUID();
     const salt = b64u(crypto.getRandomValues(new Uint8Array(16)));
@@ -327,7 +363,7 @@ async function handle(req: Request, env: Env): Promise<Response> {
       salt, balance: 0, role: "user", banned: false, createdAt: Date.now(), referenceCode: refHash
     };
 
-    const claim = await fb(env, "usernames/" + usernameHash, {
+    const claim = await fb(env, indexPath, {
       method: "PUT",
       headers: { "if-match": "null" },
       body: JSON.stringify(uid)
@@ -339,7 +375,11 @@ async function handle(req: Request, env: Env): Promise<Response> {
       await put(env, "users/" + uid, user);
       await patch(env, "references/" + refHash, { uses: Number(reference.uses || 0) + 1 });
     } catch (e) {
-      await put(env, "usernames/" + usernameHash, null);
+      // Rollback only our own claim; never delete a newer registration's index.
+      const claimed = await getWithEtag<string>(env, indexPath);
+      if (claimed.value === uid && claimed.etag) {
+        await fb(env, indexPath, { method: "DELETE", headers: { "if-match": claimed.etag } });
+      }
       throw e;
     }
 
